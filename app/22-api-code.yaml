@@ -1,0 +1,111 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-code
+  namespace: llm-app
+data:
+  main.py: |
+    import hashlib
+    import logging
+    import os
+    import time
+
+    import httpx
+    import redis
+    from fastapi import BackgroundTasks, FastAPI, HTTPException
+    from psycopg_pool import ConnectionPool
+    from pydantic import BaseModel, Field
+    from redis.backoff import NoBackoff
+    from redis.retry import Retry
+
+    log = logging.getLogger("uvicorn.error")
+    MODEL_URL = os.environ["MODEL_URL"]
+    TTL = int(os.environ.get("CACHE_TTL_SECONDS", "300"))
+    POD = os.environ.get("POD_NAME", "local")
+
+    # No retries: if the cache is down, move on to the model at once.
+    cache = redis.Redis(host=os.environ["REDIS_HOST"], decode_responses=True,
+                        socket_connect_timeout=1, socket_timeout=1,
+                        retry=Retry(NoBackoff(), 0))
+    # Host, user, database and password come from the PG* variables.
+    db = ConnectionPool("connect_timeout=3", min_size=0, max_size=4, timeout=4, open=True)
+    app = FastAPI()
+    table_ready = False
+
+
+    class Question(BaseModel):
+        prompt: str = Field(min_length=1, max_length=2000)
+
+
+    def cache_get(key):
+        try:
+            return cache.get(key)
+        except redis.RedisError as e:
+            log.warning("cache read failed, using the model: %s", e)
+
+
+    def cache_set(key, value):
+        try:
+            cache.set(key, value, ex=TTL)
+        except redis.RedisError as e:
+            log.warning("cache write failed: %s", e)
+
+
+    def save(prompt, answer, cached, ms):
+        global table_ready
+        try:
+            with db.connection() as c:
+                if not table_ready:
+                    c.execute("select pg_advisory_xact_lock(1)")  # one pod at a time
+                    c.execute("create table if not exists history("
+                              "id bigserial primary key, at timestamptz default now(), "
+                              "prompt text, answer text, cached boolean, ms int, pod text)")
+                c.execute("insert into history(prompt, answer, cached, ms, pod) "
+                          "values (%s, %s, %s, %s, %s)", (prompt, answer, cached, ms, POD))
+            table_ready = True
+        except Exception as e:
+            log.warning("history not saved: %s", e)
+
+
+    @app.get("/healthz")
+    def healthz():
+        return {"ok": True}
+
+
+    @app.post("/ask")
+    def ask(q: Question, later: BackgroundTasks):
+        start = time.monotonic()
+        key = "answer:" + hashlib.sha256(q.prompt.strip().encode()).hexdigest()
+        answer, speed = cache_get(key), None
+        cached = answer is not None
+        if not cached:
+            try:
+                # A new connection each time, so the Service can pick either model pod.
+                r = httpx.post(MODEL_URL + "/v1/chat/completions",
+                               timeout=httpx.Timeout(90, connect=3),
+                               json={"model": "qwen", "temperature": 0, "max_tokens": 120,
+                                     "messages": [{"role": "user", "content": q.prompt}]})
+                r.raise_for_status()
+            except httpx.HTTPError as e:
+                log.error("model call failed: %r", e)
+                raise HTTPException(503, "The model is unavailable, try again shortly")
+            body = r.json()
+            answer = body["choices"][0]["message"]["content"]
+            speed = body.get("timings", {}).get("predicted_per_second")
+            cache_set(key, answer)
+        ms = round((time.monotonic() - start) * 1000)
+        later.add_task(save, q.prompt, answer, cached, ms)  # after the reply is sent
+        return {"answer": answer, "cached": cached, "ms": ms,
+                "tokens_per_second": speed and round(speed, 1), "pod": POD}
+
+
+    @app.get("/history")
+    def history():
+        try:
+            with db.connection() as c:
+                rows = c.execute("select id, prompt, cached, ms, pod from history "
+                                 "order by id desc limit 10").fetchall()
+        except Exception as e:
+            log.error("history read failed: %s", e)
+            raise HTTPException(503, "History is unavailable")
+        return [dict(zip(("id", "prompt", "cached", "ms", "pod"), r)) for r in rows]
